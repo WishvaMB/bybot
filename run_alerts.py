@@ -91,6 +91,9 @@ def _format_signal_card(row: dict, exchange_id: str) -> str:
 
 
 def main() -> None:
+    active_cfg = config.load_runtime_config()
+    print(f"Active config: {active_cfg}")
+
     exchange_id = (os.environ.get("EXCHANGE_ID") or "okx").strip().lower()
     dedupe_enabled = _env_bool("DEDUPE_ALERTS", default=True)
     heartbeat_on_empty = _env_bool("HEARTBEAT_ON_EMPTY", default=False)
@@ -98,7 +101,12 @@ def main() -> None:
 
     ex = make_exchange()
     symbols = get_momentum_symbols(ex)
-    print(f"Exchange: {exchange_id} | Candidate symbols: {len(symbols)}")
+    print(
+        f"Exchange: {exchange_id} | TF: {config.PRIMARY_TF} | "
+        f"Top: {config.TOP_COINS} | MinVol: {config.MIN_QUOTE_VOL_USDT} | "
+        f"MinScore: {config.MIN_ABS_SCORE} | MinAgree: {config.MIN_AGREE_METHODS} | "
+        f"Candidates: {len(symbols)}"
+    )
 
     rows: list[dict] = []
     for sym in symbols:
