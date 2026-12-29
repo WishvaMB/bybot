@@ -37,6 +37,7 @@ jobs:
           EXCHANGE_ID: okx
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DEDUPE_ALERTS: ${{ inputs.dedupe || 'false' }}
           HEARTBEAT_ON_EMPTY: "true"
         run: python run_alerts.py
