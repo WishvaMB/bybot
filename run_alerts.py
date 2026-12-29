@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import requests
 
 import config
@@ -9,6 +10,7 @@ from engine import append_csv, evaluate_symbol
 from exchange_client import get_momentum_symbols, make_exchange
 
 STATE_FILE = ".last_alert_state.json"
+LK_TZ = ZoneInfo("Asia/Colombo")
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -84,9 +86,9 @@ def _format_signal_card(row: dict, exchange_id: str) -> str:
     return (
         f"{icon} *{row['symbol']}* — *{side}* ({exchange_id.upper()})\n"
         f"Score: `{row.get('score', 'N/A')}` | Agree: `{row.get('agree', '')}` | RSI: `{row.get('rsi', 'N/A')}`\n"
-        f"Regime: `{row.get('regime', 'N/A')}` (ADX `{row.get('adx', '-')}`) | Timing: `{row.get('timing', 'UTC')}`\n"
+        f"Regime: `{row.get('regime', 'N/A')}` (ADX `{row.get('adx', '-')}`) | Timing: `{row.get('timing', 'LK')}`\n"
         f"Entry: `{row.get('price', 'N/A')}` | SL: `{row.get('sl', '-')}` | TP: `{row.get('tp', '-')}`\n"
-        f"UTC: `{row.get('utc', '')}`{note}"
+        f"LK Time: `{row.get('utc', '')}`{note}"
     )
 
 
@@ -130,10 +132,10 @@ def main() -> None:
         if not dedupe_enabled or prev_state.get(sym) != fp:
             to_post.append(row)
 
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_lk = datetime.now(timezone.utc).astimezone(LK_TZ).strftime("%Y-%m-%d %H:%M +05:30")
 
     if to_post:
-        header = f"📡 *Hourly Scanner ({exchange_id.upper()})* — {now_utc}\n"
+        header = f"📡 *Hourly Scanner ({exchange_id.upper()})* — {now_lk}\n"
         body = "\n\n".join(_format_signal_card(r, exchange_id) for r in to_post[:10])
         extra = f"\n\n_+{len(to_post) - 10} more signal(s) omitted._" if len(to_post) > 10 else ""
         posted = send_telegram(header + body + extra)
@@ -146,11 +148,11 @@ def main() -> None:
         msg = f"Signals unchanged since last alert; skipped channel post ({len(rows)} active)."
         print(msg)
         if heartbeat_on_empty:
-            send_telegram(f"Hourly scan ({exchange_id.upper()}) @ {now_utc}: {len(rows)} active signal(s), unchanged.")
+            send_telegram(f"Hourly scan ({exchange_id.upper()}) @ {now_lk}: {len(rows)} active signal(s), unchanged.")
     else:
         print("No LONG/SHORT signals on this run.")
         if heartbeat_on_empty:
-            send_telegram(f"Hourly scan ({exchange_id.upper()}) @ {now_utc}: no LONG/SHORT signals.")
+            send_telegram(f"Hourly scan ({exchange_id.upper()}) @ {now_lk}: no LONG/SHORT signals.")
 
     if dedupe_enabled:
         _save_state(new_state)
