@@ -177,6 +177,45 @@ def evaluate_symbol(ex, symbol: str) -> dict | None:
         "timing_note": f"tf={timeframe} top={cfg['TOP_COINS']} vol>={int(cfg['MIN_QUOTE_VOL_USDT'])}",
         "utc": now_lk,
     }
+def _agree_count(row: dict) -> int:
+    agree = str(row.get("agree", "0L/0S"))
+    side = row.get("side", "HOLD")
+    try:
+        l_str, s_str = agree.split("/")
+        l_cnt = int("".join(ch for ch in l_str if ch.isdigit()) or 0)
+        s_cnt = int("".join(ch for ch in s_str if ch.isdigit()) or 0)
+    except Exception:
+        return 0
+    if side == "LONG":
+        return l_cnt
+    if side == "SHORT":
+        return s_cnt
+    return max(l_cnt, s_cnt)
+
+
+def rank_momentum_rows(rows: list[dict], total_methods: int = 15) -> list[dict]:
+    """Rank evaluated coin dicts by 'best moment' momentum quality."""
+    def _key(r: dict) -> tuple:
+        side = r.get("side", "HOLD")
+        actionable = 1 if side in ("LONG", "SHORT") else 0
+        timing = str(r.get("timing", "")).upper()
+        timing_bonus = 0.15 if "ENTER" in timing or "GO" in timing else (0.05 if "WATCH" in timing else 0.0)
+        abs_score = abs(float(r.get("score", 0.0)))
+        agree_ratio = _agree_count(r) / max(1, total_methods)
+        adx = min(float(r.get("adx", 0.0)) / 50.0, 1.0)
+        funding_drag = min(abs(float(r.get("funding", 0.0))) * 200.0, 0.25)
+        quality = (0.50 * abs_score) + (0.25 * agree_ratio) + (0.15 * adx) + timing_bonus - (0.10 * funding_drag)
+        return (actionable, quality, abs_score)
+
+    return sorted(rows, key=_key, reverse=True)
+
+
+def pick_best_moment(rows: list[dict], total_methods: int = 15) -> dict | None:
+    ranked = rank_momentum_rows(rows, total_methods=total_methods)
+    if not ranked:
+        return None
+    top = ranked[0]
+    return top if top.get("side") in ("LONG", "SHORT") else None
 
 
 def append_csv(rows: list[dict], path: str = CSV_FILE) -> None:
