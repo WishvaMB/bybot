@@ -2,10 +2,12 @@ import csv
 import math
 import os
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import config
 
 CSV_FILE = "futures_signals_log.csv"
+LK_TZ = ZoneInfo("Asia/Colombo")
 
 
 def _ema(values: list[float], period: int) -> list[float]:
@@ -159,7 +161,7 @@ def evaluate_symbol(ex, symbol: str) -> dict | None:
         sl = "-"
         tp = "-"
 
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_lk = datetime.now(timezone.utc).astimezone(LK_TZ).strftime("%Y-%m-%d %H:%M +05:30")
     return {
         "symbol": symbol,
         "side": side,
@@ -173,7 +175,7 @@ def evaluate_symbol(ex, symbol: str) -> dict | None:
         "adx": round(adx_val, 1),
         "timing": timeframe,
         "timing_note": f"tf={timeframe} top={cfg['TOP_COINS']} vol>={int(cfg['MIN_QUOTE_VOL_USDT'])}",
-        "utc": now_utc,
+        "utc": now_lk,
     }
 
 
