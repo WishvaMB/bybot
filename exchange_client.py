@@ -4,8 +4,29 @@ import pandas as pd
 import config
 
 
-def make_exchange() -> ccxt.Exchange:
-    ex = ccxt.binanceusdm({"enableRateLimit": True})
+import os
+import ccxt
+
+
+def make_exchange():
+    exchange_id = os.environ.get("EXCHANGE_ID", "bybit").strip().lower()
+
+    if exchange_id == "binanceusdm":
+        ex = ccxt.binanceusdm({
+            "enableRateLimit": True,
+            "options": {"defaultType": "swap"},
+        })
+    elif exchange_id == "okx":
+        ex = ccxt.okx({
+            "enableRateLimit": True,
+            "options": {"defaultType": "swap"},
+        })
+    else:
+        ex = ccxt.bybit({
+            "enableRateLimit": True,
+            "options": {"defaultType": "linear"},
+        })
+
     ex.load_markets()
     return ex
 
