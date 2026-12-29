@@ -25,7 +25,7 @@ jobs:
             alert-state-
       - name: Run scanner alerts
         env:
-          EXCHANGE_ID: bybit
+          EXCHANGE_ID: okx
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python run_alerts.py
