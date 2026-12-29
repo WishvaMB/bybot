@@ -1,75 +1,82 @@
 import os
 import ccxt
-import numpy as np
-import pandas as pd
+
 import config
 
 
-def make_exchange() -> ccxt.Exchange:
-    exchange_id = os.environ.get("EXCHANGE_ID", "okx").strip().lower()
+def make_exchange():
+    """Create a ccxt exchange client configured for perpetual swaps (default: okx)."""
+    config.load_runtime_config()
+    exchange_id = (os.environ.get("EXCHANGE_ID") or "okx").strip().lower()
 
-    if exchange_id == "binanceusdm":
-        ex = ccxt.binanceusdm({
-            "enableRateLimit": True,
-            "options": {"defaultType": "swap"},
-        })
-    elif exchange_id == "bybit":
-        ex = ccxt.bybit({
-            "enableRateLimit": True,
-            "options": {"defaultType": "linear"},
-        })
-    elif exchange_id == "kucoin":
-        ex = ccxt.kucoinfutures({
-            "enableRateLimit": True,
-        })
-    elif exchange_id == "gateio":
-        ex = ccxt.gateio({
-            "enableRateLimit": True,
-            "options": {"defaultType": "swap"},
-        })
-    else:
-        ex = ccxt.okx({
-            "enableRateLimit": True,
-            "options": {"defaultType": "swap"},
-        })
+    if not hasattr(ccxt, exchange_id):
+        raise ValueError(f"Unsupported EXCHANGE_ID: {exchange_id}")
 
-    ex.load_markets()
-    return ex
+    exchange_cls = getattr(ccxt, exchange_id)
+    params = {
+        "enableRateLimit": True,
+        "options": {
+            "defaultType": "swap",
+        },
+    }
+    return exchange_cls(params)
 
 
-def _resolve_market_symbol(ex: ccxt.Exchange, sym: str) -> str | None:
-    if sym in ex.markets:
-        return sym
-    if ":" not in sym and sym.endswith("/USDT"):
-        swap_sym = f"{sym}:USDT"
-        if swap_sym in ex.markets:
-            return swap_sym
-    return None
+def _quote_volume_usdt(ticker: dict, ex) -> float:
+    qv = ticker.get("quoteVolume")
+    if isinstance(qv, (int, float)) and qv > 0:
+        return float(qv)
+
+    info = ticker.get("info") or {}
+    for key in ("volCcy24h", "turnover24h", "quoteVolume"):
+        val = info.get(key)
+        if val is not None:
+            try:
+                fval = float(val)
+                if fval > 0:
+                    return fval
+            except (TypeError, ValueError):
+                pass
+
+    base_vol = ticker.get("baseVolume")
+    last = ticker.get("last")
+    if isinstance(base_vol, (int, float)) and isinstance(last, (int, float)):
+        return float(base_vol) * float(last)
+
+    return 0.0
 
 
-def get_momentum_symbols(ex: ccxt.Exchange) -> list[str]:
+def get_momentum_symbols(ex) -> list[str]:
+    """Return top USDT perpetual swap symbols filtered by config.MIN_QUOTE_VOL_USDT and config.TOP_COINS."""
+    cfg = config.load_runtime_config()
+    top_n = cfg["TOP_COINS"]
+    min_vol = cfg["MIN_QUOTE_VOL_USDT"]
+
+    markets = ex.load_markets()
     tickers = ex.fetch_tickers()
-    rows = []
-    for sym, t in tickers.items():
-        market = ex.markets.get(sym, {})
-        if market.get("active") is False:
+
+    candidates: list[tuple[float, str]] = []
+    for symbol, market in markets.items():
+        if not market.get("active", True):
+            continue
+        if not market.get("swap"):
+            continue
+        if market.get("linear") is False:
             continue
         if market.get("quote") != "USDT":
             continue
-        if market.get("linear") is False and market.get("swap") is not True:
+
+        ticker = tickers.get(symbol)
+        if not ticker:
             continue
-        qvol = float(t.get("quoteVolume") or 0.0)
-        pct = float(t.get("percentage") or 0.0)
-        if qvol >= config.MIN_QUOTE_VOL_USDT and abs(pct) >= 3.0:
-            rows.append({"symbol": sym, "rank": abs(pct) * np.log10(max(qvol, 1.0))})
 
-    picked = []
-    if rows:
-        df = pd.DataFrame(rows).sort_values("rank", ascending=False).head(config.TOP_COINS)
-        picked = df["symbol"].tolist()
+        vol_usdt = _quote_volume_usdt(ticker, ex)
+        if vol_usdt < min_vol:
+            continue
 
-    for sym in getattr(config, "EXTRA_WATCHLIST", []):
-        resolved = _resolve_market_symbol(ex, sym)
-        if resolved and resolved not in picked:
-            picked.append(resolved)
-    return picked
+        pct = ticker.get("percentage")
+        rank_metric = abs(float(pct)) if isinstance(pct, (int, float)) else vol_usdt
+        candidates.append((rank_metric, symbol))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [symbol for _, symbol in candidates[:top_n]]
