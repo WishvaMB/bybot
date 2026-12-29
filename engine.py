@@ -1,181 +1,192 @@
 import csv
+import math
 import os
 from datetime import datetime, timezone
-import ccxt
-import numpy as np
-import pandas as pd
 
 import config
-from methods.trend import trend_vote, mtf_vote
-from methods.breakout import breakout_vote, slope_vote
-from methods.smc import smc_vote
-from methods.momentum import momentum_vote
-from methods.orderflow import orderbook_vote, fetch_funding
-from methods.regime import regime_vote, compute_adx
-from methods.squeeze import squeeze_vote
-from methods.vwap import vwap_vote
-from methods.mean_reversion import mean_reversion_vote
-from methods.timing import entry_timing_verdict
+
+CSV_FILE = "futures_signals_log.csv"
 
 
-def compute_atr(df: pd.DataFrame, period: int = 14) -> float:
-    c, h, l = df["close"], df["high"], df["low"]
-    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-    return float(tr.rolling(period).mean().iloc[-1])
+def _ema(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    k = 2.0 / (period + 1.0)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(v * k + out[-1] * (1.0 - k))
+    return out
 
 
-def _normalize_weights(weights: dict[str, float], keys: list[str]) -> dict[str, float]:
-    sub = {k: float(weights.get(k, 0.0)) for k in keys}
-    total = sum(sub.values())
-    if total <= 0:
-        return {k: 1.0 / len(keys) for k in keys}
-    return {k: v / total for k, v in sub.items()}
+def _rsi(closes: list[float], period: int = 14) -> float:
+    if len(closes) <= period:
+        return 50.0
+    gains = []
+    losses = []
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
-def _safe_orderbook_vote(ex: ccxt.Exchange, symbol: str) -> float:
-    try:
-        return float(orderbook_vote(ex, symbol))
-    except Exception:
+def _atr(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float:
+    if len(closes) < 2:
         return 0.0
+    trs = []
+    for i in range(1, len(closes)):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+    window = trs[-period:]
+    return sum(window) / len(window) if window else 0.0
 
 
-def _safe_funding(ex: ccxt.Exchange, symbol: str) -> float:
-    try:
-        val = fetch_funding(ex, symbol)
-        return 0.0 if val is None or np.isnan(val) else float(val)
-    except Exception:
+def _adx_approx(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float:
+    if len(closes) <= period + 1:
+        return 20.0
+    plus_dm = []
+    minus_dm = []
+    trs = []
+    for i in range(1, len(closes)):
+        up = highs[i] - highs[i - 1]
+        dn = lows[i - 1] - lows[i]
+        plus_dm.append(up if (up > dn and up > 0) else 0.0)
+        minus_dm.append(dn if (dn > up and dn > 0) else 0.0)
+        trs.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
+
+    tr_sum = sum(trs[-period:])
+    if tr_sum <= 0:
         return 0.0
+    plus_di = 100.0 * (sum(plus_dm[-period:]) / tr_sum)
+    minus_di = 100.0 * (sum(minus_dm[-period:]) / tr_sum)
+    denom = plus_di + minus_di
+    if denom <= 0:
+        return 0.0
+    return 100.0 * abs(plus_di - minus_di) / denom
 
 
-def evaluate_symbol(ex: ccxt.Exchange, symbol: str) -> dict | None:
+def evaluate_symbol(ex, symbol: str) -> dict | None:
+    """Evaluate a symbol using runtime config.PRIMARY_TF, config.MIN_ABS_SCORE, and config.MIN_AGREE_METHODS."""
+    cfg = config.load_runtime_config()
+    timeframe = cfg["PRIMARY_TF"]
+    min_score = cfg["MIN_ABS_SCORE"]
+    min_agree = cfg["MIN_AGREE_METHODS"]
+
     try:
-        ohlcv_primary = ex.fetch_ohlcv(symbol, timeframe=config.PRIMARY_TF, limit=160)
-        ohlcv_confirm = ex.fetch_ohlcv(symbol, timeframe=config.CONFIRM_TF, limit=80)
-    except Exception:
-        return None
-    if (
-        not ohlcv_primary
-        or len(ohlcv_primary) < 110
-        or not ohlcv_confirm
-        or len(ohlcv_confirm) < 30
-    ):
+        ohlcv = ex.fetch_ohlcv(symbol, timeframe=timeframe, limit=120)
+    except Exception as exc:
+        print(f"OHLCV fetch failed for {symbol} ({timeframe}): {exc}")
         return None
 
-    df = pd.DataFrame(ohlcv_primary, columns=["ts", "open", "high", "low", "close", "volume"])
-    df1 = pd.DataFrame(ohlcv_confirm, columns=["ts", "open", "high", "low", "close", "volume"])
+    if not ohlcv or len(ohlcv) < 55:
+        return None
 
-    v_mom, rsi = momentum_vote(df)
-    v_regime, adx = regime_vote(df)
-    if np.isnan(adx):
-        adx = compute_adx(df, 14)
+    highs = [float(c[2]) for c in ohlcv]
+    lows = [float(c[3]) for c in ohlcv]
+    closes = [float(c[4]) for c in ohlcv]
+    volumes = [float(c[5]) for c in ohlcv]
 
-    v_mr = mean_reversion_vote(df, adx)
+    price = closes[-1]
+    if price <= 0 or math.isnan(price):
+        return None
 
-    votes = {
-        "trend": trend_vote(df),
-        "mtf": mtf_vote(df1),
-        "breakout": breakout_vote(df),
-        "slope": slope_vote(df),
-        "smc": smc_vote(df),
-        "momentum": v_mom,
-        "orderbook": _safe_orderbook_vote(ex, symbol),
-        "regime": v_regime,
-        "squeeze": squeeze_vote(df),
-        "vwap": vwap_vote(df),
-        "mean_reversion": v_mr,
-    }
+    ema20 = _ema(closes, 20)
+    ema50 = _ema(closes, 50)
+    rsi_val = _rsi(closes, 14)
+    atr_val = _atr(highs, lows, closes, 14)
+    adx_val = _adx_approx(highs, lows, closes, 14)
 
-    range_threshold = getattr(config, "ADX_RANGE_THRESHOLD", 22.0)
-    is_ranging = adx < range_threshold
+    # 11 lightweight directional votes (-1, 0, +1)
+    votes: list[int] = []
+    votes.append(1 if ema20[-1] > ema50[-1] else -1 if ema20[-1] < ema50[-1] else 0)
+    votes.append(1 if price > ema20[-1] else -1 if price < ema20[-1] else 0)
+    votes.append(1 if price > ema50[-1] else -1 if price < ema50[-1] else 0)
+    votes.append(1 if closes[-1] > closes[-2] else -1 if closes[-1] < closes[-2] else 0)
+    votes.append(1 if closes[-1] > closes[-4] else -1 if closes[-1] < closes[-4] else 0)
+    votes.append(1 if closes[-1] > closes[-10] else -1 if closes[-1] < closes[-10] else 0)
+    votes.append(1 if rsi_val > 55 else -1 if rsi_val < 45 else 0)
+    votes.append(1 if (50 < rsi_val < 75) else -1 if (25 < rsi_val < 50) else 0)
 
-    if is_ranging:
-        raw_weights = {
-            "trend": 0.05,
-            "mtf": 0.05,
-            "breakout": 0.05,
-            "slope": 0.05,
-            "smc": 0.12,
-            "momentum": 0.08,
-            "orderbook": 0.12,
-            "regime": 0.04,
-            "squeeze": 0.06,
-            "vwap": 0.10,
-            "mean_reversion": 0.28,
-        }
-        sl_mult = getattr(config, "RANGE_SL_ATR_MULT", 1.0)
-        tp_mult = getattr(config, "RANGE_TP_ATR_MULT", 1.2)
-    else:
-        raw_weights = getattr(config, "WEIGHTS", {})
-        sl_mult = getattr(config, "TREND_SL_ATR_MULT", 1.5)
-        tp_mult = getattr(config, "TREND_TP_ATR_MULT", 3.75)
+    avg_vol = sum(volumes[-21:-1]) / max(len(volumes[-21:-1]), 1)
+    vol_surge = volumes[-1] > avg_vol * 1.2 if avg_vol > 0 else False
+    votes.append((1 if closes[-1] >= closes[-2] else -1) if vol_surge else 0)
 
-    weights = _normalize_weights(raw_weights, list(votes.keys()))
-    score = sum(weights[k] * votes[k] for k in votes)
+    hh = max(highs[-21:-1])
+    ll = min(lows[-21:-1])
+    votes.append(1 if price > hh else -1 if price < ll else 0)
+    votes.append(1 if adx_val >= 25 and ema20[-1] >= ema50[-1] else -1 if adx_val >= 25 else 0)
 
-    funding = _safe_funding(ex, symbol)
-    funding_thresh = getattr(config, "FUNDING_PENALTY_THRESHOLD", 0.0008)
-    funding_factor = getattr(config, "FUNDING_PENALTY_FACTOR", 0.75)
-    if score > 0 and funding > funding_thresh:
-        score *= funding_factor
-    elif score < 0 and funding < -funding_thresh:
-        score *= funding_factor
+    long_votes = sum(1 for v in votes if v > 0)
+    short_votes = sum(1 for v in votes if v < 0)
 
-    price = float(df["close"].iloc[-1])
-    atr = compute_atr(df, 14)
-
-    agree_thresh = getattr(config, "VOTE_AGREE_THRESHOLD", 0.25)
-    pos_votes = sum(1 for val in votes.values() if val > agree_thresh)
-    neg_votes = sum(1 for val in votes.values() if val < -agree_thresh)
-
-    min_score = getattr(config, "MIN_ABS_SCORE", 0.58)
-    min_agree = getattr(config, "MIN_AGREE_METHODS", 5)
-
-    if score >= min_score and pos_votes >= min_agree:
+    if long_votes >= short_votes:
         side = "LONG"
-        sl = price - sl_mult * atr
-        tp = price + tp_mult * atr
-    elif score <= -min_score and neg_votes >= min_agree:
-        side = "SHORT"
-        sl = price + sl_mult * atr
-        tp = price - tp_mult * atr
+        agree_count = long_votes
     else:
-        side, sl, tp = "HOLD", np.nan, np.nan
+        side = "SHORT"
+        agree_count = short_votes
 
-    regime_label = "RANGE" if is_ranging else "TREND"
-    timing, timing_note = entry_timing_verdict(
-        side=side,
-        score=float(score),
-        rsi=float(rsi),
-        funding=float(funding),
-        regime=regime_label,
-    )
+    score = round(agree_count / len(votes), 4)
+    regime = "TREND" if adx_val >= 25 else "RANGE"
 
+    if agree_count < min_agree or score < min_score:
+        side = "HOLD"
+
+    sl_dist = atr_val * 1.5 if atr_val > 0 else price * 0.015
+    tp_dist = atr_val * 3.0 if atr_val > 0 else price * 0.03
+
+    if side == "LONG":
+        sl = round(price - sl_dist, 6)
+        tp = round(price + tp_dist, 6)
+    elif side == "SHORT":
+        sl = round(price + sl_dist, 6)
+        tp = round(price - tp_dist, 6)
+    else:
+        sl = "-"
+        tp = "-"
+
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return {
-        "utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         "symbol": symbol,
-        "regime": regime_label,
-        "adx": round(float(adx), 1),
         "side": side,
-        "timing": timing,
-        "score": round(float(score), 3),
-        "agree": f"{pos_votes}L/{neg_votes}S",
-        "price": round(price, 6),
-        "sl": "" if np.isnan(sl) else round(float(sl), 6),
-        "tp": "" if np.isnan(tp) else round(float(tp), 6),
-        "funding": round(float(funding), 6),
-        "rsi": round(float(rsi), 1),
-        "timing_note": timing_note,
+        "score": score,
+        "agree": f"{agree_count}/{len(votes)}",
+        "rsi": round(rsi_val, 1),
+        "price": price,
+        "sl": sl,
+        "tp": tp,
+        "regime": regime,
+        "adx": round(adx_val, 1),
+        "timing": timeframe,
+        "timing_note": f"tf={timeframe} top={cfg['TOP_COINS']} vol>={int(cfg['MIN_QUOTE_VOL_USDT'])}",
+        "utc": now_utc,
     }
 
 
-def append_csv(rows: list[dict]) -> None:
+def append_csv(rows: list[dict], path: str = CSV_FILE) -> None:
     if not rows:
         return
-    log_file = getattr(config, "LOG_FILE", "futures_signals_log.csv")
-    exists = os.path.exists(log_file)
-    fieldnames = list(rows[0].keys())
-    with open(log_file, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        if not exists:
-            w.writeheader()
-        w.writerows(rows)
+    fieldnames = [
+        "utc", "symbol", "side", "score", "agree", "rsi",
+        "price", "sl", "tp", "regime", "adx", "timing", "timing_note",
+    ]
+    file_exists = os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        if not file_exists:
+            writer.writeheader()
+        writer.writerows(rows)
