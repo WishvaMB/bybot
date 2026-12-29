@@ -1,123 +1,151 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from datetime import datetime, timezone
 import requests
 
 import config
-from engine import evaluate_symbol
+from engine import append_csv, evaluate_symbol
 from exchange_client import get_momentum_symbols, make_exchange
 
-STATE_FILE = Path(".last_alert_state.json")
+STATE_FILE = ".last_alert_state.json"
 
 
-def _escape_html(text: str) -> str:
-    return (
-        str(text)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
-
-
-def _split_chunks(lines: list[str], limit: int = 3800) -> list[str]:
-    chunks, current = [], ""
-    for line in lines:
-        candidate = f"{current}\n{line}" if current else line
-        if len(candidate) > limit:
-            if current:
-                chunks.append(current)
-            current = line[:limit]
-        else:
-            current = candidate
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def send_channel_message(text: str) -> None:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    channel_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not channel_id:
-        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    for chunk in _split_chunks(text.splitlines()):
-        resp = requests.post(
-            url,
-            json={
-                "chat_id": channel_id,
-                "text": chunk,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=20,
-        )
-        if not resp.ok:
-            raise RuntimeError(f"Telegram API error {resp.status_code}: {resp.text}")
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _load_state() -> dict:
-    if not STATE_FILE.exists():
+    if not os.path.exists(STATE_FILE):
         return {}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def _save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+    except Exception as exc:
+        print(f"Warning: failed to save {STATE_FILE}: {exc}")
+
+
+def _signal_fingerprint(row: dict) -> str:
+    payload = "|".join(
+        str(row.get(k, ""))
+        for k in ("symbol", "side", "regime", "timing", "sl", "tp")
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def send_telegram(text: str, parse_mode: str | None = "Markdown") -> bool:
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID; skipping Telegram post.")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    chunks = [text[i : i + 3900] for i in range(0, len(text), 3900)] or [text]
+
+    for chunk in chunks:
+        payload = {
+            "chat_id": chat_id,
+            "text": chunk,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+
+        try:
+            resp = requests.post(url, json=payload, timeout=20)
+            if resp.status_code == 400 and parse_mode:
+                payload.pop("parse_mode", None)
+                resp = requests.post(url, json=payload, timeout=20)
+            resp.raise_for_status()
+        except Exception as exc:
+            print(f"Telegram send failed: {exc}")
+            return False
+
+    return True
+
+
+def _format_signal_card(row: dict, exchange_id: str) -> str:
+    side = row.get("side", "HOLD")
+    icon = "🟢" if side == "LONG" else "🔴" if side == "SHORT" else "⚪"
+    note = f"\n_{row['timing_note']}_" if row.get("timing_note") else ""
+    return (
+        f"{icon} *{row['symbol']}* — *{side}* ({exchange_id.upper()})\n"
+        f"Score: `{row.get('score', 'N/A')}` | Agree: `{row.get('agree', '')}` | RSI: `{row.get('rsi', 'N/A')}`\n"
+        f"Regime: `{row.get('regime', 'N/A')}` (ADX `{row.get('adx', '-')}`) | Timing: `{row.get('timing', 'UTC')}`\n"
+        f"Entry: `{row.get('price', 'N/A')}` | SL: `{row.get('sl', '-')}` | TP: `{row.get('tp', '-')}`\n"
+        f"UTC: `{row.get('utc', '')}`{note}"
+    )
 
 
 def main() -> None:
+    exchange_id = (os.environ.get("EXCHANGE_ID") or "okx").strip().lower()
+    dedupe_enabled = _env_bool("DEDUPE_ALERTS", default=True)
+    heartbeat_on_empty = _env_bool("HEARTBEAT_ON_EMPTY", default=False)
+    save_csv = _env_bool("SAVE_CSV_LOG", default=False)
+
     ex = make_exchange()
     symbols = get_momentum_symbols(ex)
-    alerts = []
+    print(f"Exchange: {exchange_id} | Candidate symbols: {len(symbols)}")
+
+    rows: list[dict] = []
     for sym in symbols:
         rec = evaluate_symbol(ex, sym)
-        if rec and rec.get("side") in ("LONG", "SHORT"):
-            alerts.append(rec)
-
-    if not alerts:
-        print("No LONG/SHORT signals on this run.")
-        return
-
-    dedupe = os.environ.get("DEDUPE_ALERTS", "true").lower() in ("1", "true", "yes")
-    state = _load_state()
-    fresh_alerts = []
-
-    for r in alerts:
-        sig_key = f"{r['symbol']}:{r['side']}:{r.get('timing', '')}"
-        digest = hashlib.sha256(sig_key.encode()).hexdigest()[:12]
-        if dedupe and state.get(r["symbol"]) == digest:
+        if not rec:
             continue
-        state[r["symbol"]] = digest
-        fresh_alerts.append(r)
+        if rec.get("side") in ("LONG", "SHORT"):
+            rows.append(rec)
 
-    if not fresh_alerts:
-        print("Signals unchanged since last alert; skipped channel post.")
-        return
+    if save_csv and rows:
+        append_csv(rows)
 
-    lines = [
-        f"<b>Binance USDT-M Futures ({_escape_html(config.PRIMARY_TF)})</b>",
-        f"UTC: {_escape_html(fresh_alerts[0]['utc'])}",
-        "",
-    ]
-    for r in fresh_alerts:
-        emoji = "🟢" if r["side"] == "LONG" else "🔴"
-        lines.append(
-            f"{emoji} <b>{_escape_html(r['symbol'])}</b> — <b>{_escape_html(r['side'])}</b> "
-            f"({_escape_html(r.get('regime', ''))}, ADX {r.get('adx', '-')})\n"
-            f"Score: <code>{r['score']}</code> ({r.get('agree', '')}) | RSI: <code>{r.get('rsi', '')}</code>\n"
-            f"Entry: <code>{r['price']}</code> | SL: <code>{r['sl']}</code> | TP: <code>{r['tp']}</code>\n"
-            f"Timing: <b>{_escape_html(r.get('timing', ''))}</b> — {_escape_html(r.get('timing_note', ''))}"
+    prev_state = _load_state()
+    new_state: dict[str, str] = {}
+    to_post: list[dict] = []
+
+    for row in rows:
+        sym = str(row["symbol"])
+        fp = _signal_fingerprint(row)
+        new_state[sym] = fp
+        if not dedupe_enabled or prev_state.get(sym) != fp:
+            to_post.append(row)
+
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    if to_post:
+        header = f"📡 *Hourly Scanner ({exchange_id.upper()})* — {now_utc}\n"
+        body = "\n\n".join(_format_signal_card(r, exchange_id) for r in to_post[:10])
+        extra = f"\n\n_+{len(to_post) - 10} more signal(s) omitted._" if len(to_post) > 10 else ""
+        posted = send_telegram(header + body + extra)
+        print(
+            f"Posted {len(to_post)} signal(s) to Telegram channel."
+            if posted
+            else "Failed to post signals to Telegram channel."
         )
-        lines.append("")
+    elif rows and dedupe_enabled:
+        msg = f"Signals unchanged since last alert; skipped channel post ({len(rows)} active)."
+        print(msg)
+        if heartbeat_on_empty:
+            send_telegram(f"Hourly scan ({exchange_id.upper()}) @ {now_utc}: {len(rows)} active signal(s), unchanged.")
+    else:
+        print("No LONG/SHORT signals on this run.")
+        if heartbeat_on_empty:
+            send_telegram(f"Hourly scan ({exchange_id.upper()}) @ {now_utc}: no LONG/SHORT signals.")
 
-    send_channel_message("\n".join(lines).strip())
-    _save_state(state)
-    print(f"Posted {len(fresh_alerts)} signal(s) to Telegram channel.")
+    if dedupe_enabled:
+        _save_state(new_state)
 
 
 if __name__ == "__main__":
